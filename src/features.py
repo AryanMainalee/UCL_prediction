@@ -23,12 +23,15 @@ REQUIRED_GAMES_COLUMNS = [
     "game_id",
     "competition_id",
     "season",
+    "round",
     "date",
     "home_club_id",
     "away_club_id",
     "home_club_goals",
     "away_club_goals",
     "competition_type",
+    "is_neutral",
+    "confederation",
 ]
 
 REQUIRED_CLUBS_COLUMNS = [
@@ -183,6 +186,19 @@ def load_processed_games(path: str | Path = DEFAULT_GAMES_PATH) -> pd.DataFrame:
     ]
     games[integer_columns] = games[integer_columns].astype(int)
 
+    # Venue and competition metadata used by the Elo engine.
+    if not pd.api.types.is_bool_dtype(games["is_neutral"]):
+        if set(games["is_neutral"].dropna().unique()) <= {0, 1}:
+            games["is_neutral"] = games["is_neutral"].astype(bool)
+        else:
+            raise ValueError("Games contain non-boolean is_neutral values.")
+    if games["is_neutral"].isna().any():
+        raise ValueError("Games contain missing is_neutral values.")
+    if games["round"].isna().any():
+        raise ValueError("Games contain missing round values.")
+    if games["confederation"].isna().any():
+        raise ValueError("Games contain missing confederation values.")
+
     if games["game_id"].duplicated().any():
         raise ValueError("Games contain duplicate game_id values.")
     if (games["home_club_id"] == games["away_club_id"]).any():
@@ -223,10 +239,14 @@ def load_processed_clubs(path: str | Path = DEFAULT_CLUBS_PATH) -> pd.DataFrame:
 
 
 def _club_only_games(games: pd.DataFrame) -> pd.DataFrame:
-    """Exclude national-team fixtures; unknown competition types stay in."""
-    return games.loc[
-        games["competition_type"] != "national_team_competition"
-    ].copy()
+    """Exclude national-team fixtures and rows with unknown competition types.
+
+    ``NaN != "national_team_competition"`` is True, so null types would slip
+    through a plain inequality filter; they are excluded explicitly here.
+    """
+    typed = games["competition_type"].notna()
+    club_typed = games["competition_type"] != "national_team_competition"
+    return games.loc[typed & club_typed].copy()
 
 
 def _team_match_rows(games: pd.DataFrame) -> pd.DataFrame:
@@ -468,16 +488,23 @@ def update_elo_pair(
 def compute_elo_ratings(
     games: pd.DataFrame,
     k_factor: float = 20.0,
+    european_k_factor: float = 40.0,
     home_advantage: float = 100.0,
     base_rating: float = 1500.0,
     return_history: bool = False,
 ) -> pd.DataFrame | tuple[pd.DataFrame, pd.DataFrame]:
     """Update Elo match by match in date order from base_rating.
 
-    Set return_history=True to also get pre/post ratings for every fixture.
+    European fixtures (``confederation == "europa"``) update with the larger
+    ``european_k_factor`` because they are the competitions we predict;
+    all other fixtures use ``k_factor``. Neutral venues (finals) update with
+    no home advantage. Set return_history=True to also get pre/post ratings
+    for every fixture.
     """
     if k_factor <= 0:
         raise ValueError("k_factor must be greater than zero.")
+    if european_k_factor <= 0:
+        raise ValueError("european_k_factor must be greater than zero.")
     if home_advantage < 0:
         raise ValueError("home_advantage cannot be negative.")
     if base_rating <= 0:
@@ -501,10 +528,18 @@ def compute_elo_ratings(
         home_club_id = int(row.home_club_id)
         away_club_id = int(row.away_club_id)
 
+        # European matches update ratings faster; finals have no home edge.
+        match_k = (
+            european_k_factor
+            if row.confederation == "europa"
+            else k_factor
+        )
+        venue_advantage = 0.0 if row.is_neutral else home_advantage
+
         home_pre = ratings[home_club_id]
         away_pre = ratings[away_club_id]
         predicted_home = expected_score(
-            home_pre, away_pre, home_advantage
+            home_pre, away_pre, venue_advantage
         )
         actual_home = match_result(
             int(row.home_club_goals), int(row.away_club_goals)
@@ -515,8 +550,8 @@ def compute_elo_ratings(
             away_pre,
             int(row.home_club_goals),
             int(row.away_club_goals),
-            k_factor=k_factor,
-            home_advantage=home_advantage,
+            k_factor=match_k,
+            home_advantage=venue_advantage,
         )
         ratings[home_club_id] = home_post
         ratings[away_club_id] = away_post
@@ -532,6 +567,8 @@ def compute_elo_ratings(
                     "away_club_id": away_club_id,
                     "home_goals": int(row.home_club_goals),
                     "away_goals": int(row.away_club_goals),
+                    "neutral": bool(row.is_neutral),
+                    "k_factor": match_k,
                     "home_elo_pre": home_pre,
                     "away_elo_pre": away_pre,
                     "home_expected": predicted_home,
@@ -613,6 +650,7 @@ def build_team_features(
     clubs: pd.DataFrame,
     rolling_windows: tuple[int, ...] | list[int] = (5, 10),
     k_factor: float = 20.0,
+    european_k_factor: float = 40.0,
     home_advantage: float = 100.0,
     base_rating: float = 1500.0,
 ) -> pd.DataFrame:
@@ -621,6 +659,7 @@ def build_team_features(
     elo_features = compute_elo_ratings(
         games,
         k_factor=k_factor,
+        european_k_factor=european_k_factor,
         home_advantage=home_advantage,
         base_rating=base_rating,
     )
@@ -789,6 +828,7 @@ def run_feature_pipeline(
     output_path: str | Path = DEFAULT_OUTPUT_PATH,
     rolling_windows: tuple[int, ...] | list[int] = (5, 10),
     k_factor: float = 20.0,
+    european_k_factor: float = 40.0,
     home_advantage: float = 100.0,
     base_rating: float = 1500.0,
 ) -> tuple[pd.DataFrame, Path]:
@@ -800,6 +840,7 @@ def run_feature_pipeline(
         clubs,
         rolling_windows=rolling_windows,
         k_factor=k_factor,
+        european_k_factor=european_k_factor,
         home_advantage=home_advantage,
         base_rating=base_rating,
     )
@@ -840,7 +881,13 @@ def main(argv: list[str] | None = None) -> int:
         "--k-factor",
         type=float,
         default=20.0,
-        help="Elo K-factor (default: 20).",
+        help="Elo K-factor for non-European matches (default: 20).",
+    )
+    parser.add_argument(
+        "--european-k-factor",
+        type=float,
+        default=40.0,
+        help="Elo K-factor for European matches (default: 40).",
     )
     parser.add_argument(
         "--home-advantage",
@@ -862,6 +909,7 @@ def main(argv: list[str] | None = None) -> int:
         output_path=args.output,
         rolling_windows=args.rolling_windows,
         k_factor=args.k_factor,
+        european_k_factor=args.european_k_factor,
         home_advantage=args.home_advantage,
         base_rating=args.base_rating,
     )
@@ -872,7 +920,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"Rolling windows: {sorted(set(args.rolling_windows))}")
     print(
-        f"Elo parameters: K={args.k_factor:g}, "
+        f"Elo parameters: K={args.k_factor:g} (non-European), "
+        f"K={args.european_k_factor:g} (European), "
         f"home advantage={args.home_advantage:g}, "
         f"base rating={args.base_rating:g}"
     )

@@ -4,6 +4,17 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROCESSED_DATA_DIR = PROJECT_ROOT / "data" / "processed"
 
+# Competition types that contain club fixtures we can model.
+ALLOWED_COMPETITION_TYPES = {
+    "domestic_league",
+    "domestic_cup",
+    "international_cup",
+    "other",
+}
+# One-off showpiece finals are played at neutral venues (matched on the
+# casefolded round label).
+NEUTRAL_ROUNDS = {"final"}
+
 
 def export_processed_data(df: pd.DataFrame, filename: str) -> None:
     """Export a processed DataFrame to the data/processed directory."""
@@ -83,7 +94,84 @@ def load_team_details(filepath: str | Path) -> pd.DataFrame:
     return df_cleaned.reset_index(drop=True)
 
 
-def load_game_details(filepath: str | Path) -> pd.DataFrame:
+def _join_competition_metadata(
+    games: pd.DataFrame, competitions_filepath: str | Path
+) -> pd.DataFrame:
+    """Attach competition metadata and drop unclassifiable competitions."""
+    competitions = load_competition_details(competitions_filepath)
+    metadata = competitions[["competition_id", "type", "confederation"]]
+
+    merged = games.merge(
+        metadata,
+        on="competition_id",
+        how="left",
+        validate="many_to_one",
+    )
+
+    before = len(merged)
+    unknown = merged["type"].isna()
+    merged = merged.loc[~unknown]
+    if before != len(merged):
+        print(
+            f"Dropped {before - len(merged)} rows from competitions missing "
+            "in the competitions dataset."
+        )
+
+    # The competitions table is authoritative for the competition type.
+    merged["competition_type"] = merged["type"]
+    merged = merged.drop(columns=["type"])
+
+    before = len(merged)
+    allowed = merged["competition_type"].isin(ALLOWED_COMPETITION_TYPES)
+    merged = merged.loc[allowed]
+    if before != len(merged):
+        print(
+            f"Dropped {before - len(merged)} rows outside the allowed "
+            f"competition types {sorted(ALLOWED_COMPETITION_TYPES)}."
+        )
+
+    return merged
+
+
+def _keep_known_clubs_only(
+    games: pd.DataFrame, clubs_filepath: str | Path
+) -> pd.DataFrame:
+    """Keep only matches where both clubs appear in the clubs dataset."""
+    path = _require_file(clubs_filepath)
+    clubs = pd.read_csv(path)
+    _validate_columns(clubs, ["club_id"], "clubs")
+
+    known_ids = set(pd.to_numeric(clubs["club_id"], errors="coerce").dropna())
+    both_known = games["home_club_id"].isin(known_ids) & games[
+        "away_club_id"
+    ].isin(known_ids)
+
+    before = len(games)
+    filtered = games.loc[both_known]
+    if before != len(filtered):
+        print(
+            f"Dropped {before - len(filtered)} rows where at least one club "
+            "is missing from the clubs dataset."
+        )
+    return filtered
+
+
+def load_game_details(
+    filepath: str | Path,
+    *,
+    competitions_filepath: str | Path | None = None,
+    clubs_filepath: str | Path | None = None,
+) -> pd.DataFrame:
+    """Load and clean the games dataset.
+
+    When ``competitions_filepath`` is given, competition metadata is joined on
+    ``competition_id``: null ``competition_type`` values are backfilled, rows
+    whose competition is unknown or of a disallowed type (e.g. national-team
+    competitions) are dropped, and ``confederation`` is added.
+
+    When ``clubs_filepath`` is given, only matches with both clubs present in
+    the clubs dataset are kept, so scoring and concession totals stay balanced.
+    """
     path = _require_file(filepath)
     df = pd.read_csv(path)
 
@@ -91,6 +179,7 @@ def load_game_details(filepath: str | Path) -> pd.DataFrame:
         "game_id",
         "competition_id",
         "season",
+        "round",
         "date",
         "home_club_id",
         "away_club_id",
@@ -131,6 +220,7 @@ def load_game_details(filepath: str | Path) -> pd.DataFrame:
         df_cleaned["competition_id"]
     ).str.upper()
     df_cleaned["competition_type"] = _clean_text(df_cleaned["competition_type"])
+    df_cleaned["round"] = _clean_text(df_cleaned["round"])
 
     # Remove rows that cannot be linked to a competition.
     before = len(df_cleaned)
@@ -143,6 +233,22 @@ def load_game_details(filepath: str | Path) -> pd.DataFrame:
     ).astype("Int64")
 
     df_cleaned["date"] = pd.to_datetime(df_cleaned["date"], errors="coerce")
+
+    # Remove rows whose date cannot be parsed; they cannot be ordered in time.
+    before = len(df_cleaned)
+    df_cleaned = df_cleaned.dropna(subset=["date"])
+    if before != len(df_cleaned):
+        print(f"Dropped {before - len(df_cleaned)} rows with missing or bad dates.")
+
+    # Finals are played at a neutral venue, so no home advantage applies.
+    df_cleaned["is_neutral"] = (
+        df_cleaned["round"].str.casefold().isin(NEUTRAL_ROUNDS)
+    )
+
+    if competitions_filepath is not None:
+        df_cleaned = _join_competition_metadata(df_cleaned, competitions_filepath)
+    if clubs_filepath is not None:
+        df_cleaned = _keep_known_clubs_only(df_cleaned, clubs_filepath)
 
     # Remove duplicate games, keeping the first occurrence.
     dupes = df_cleaned["game_id"].duplicated().sum()
@@ -165,6 +271,7 @@ def load_competition_details(filepath: str | Path) -> pd.DataFrame:
         "name",
         "sub_type",
         "type",
+        "confederation",
         "domestic_league_code",
     ]
 

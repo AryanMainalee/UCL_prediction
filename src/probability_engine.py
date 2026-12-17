@@ -16,13 +16,23 @@ import numpy as np
 import pandas as pd
 from scipy.stats import poisson
 
+from src.poisson_model import (
+    DEFAULT_HALF_LIFE_DAYS,
+    DEFAULT_RIDGE,
+    PoissonStrengthModel,
+    fit_poisson_model,
+)
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_FEATURES_PATH = (
     PROJECT_ROOT / "data" / "processed" / "team_features.csv"
 )
+DEFAULT_GAMES_PATH = PROJECT_ROOT / "data" / "processed" / "games_cleaned.csv"
 
 DEFAULT_MAX_GOALS = 10
 DEFAULT_RHO = -0.13
+# Pseudo-matches pulling per-team rates toward the league rate.
+DEFAULT_SHRINK_MATCHES = 30.0
 
 REQUIRED_STRENGTH_COLUMNS = [
     "club_id",
@@ -175,14 +185,24 @@ def compute_home_advantage(features: pd.DataFrame) -> float:
     return _positive_float(home_rate / away_rate, "home advantage factor")
 
 
-def compute_team_strengths(features: pd.DataFrame) -> pd.DataFrame:
+def compute_team_strengths(
+    features: pd.DataFrame,
+    shrink_matches: float = DEFAULT_SHRINK_MATCHES,
+) -> pd.DataFrame:
     """Attack and defence strengths relative to their league rates.
 
-    Attack divides a club's scoring rate by the league scoring rate, defence
-    divides its concession rate by the league concession rate. Both scales
-    therefore average to exactly 1.0, and a higher defence strength means
-    more goals conceded.
+    Per-team rates are shrunk toward the league rate with the pseudo-match
+    formula ``(goals + shrink_matches * rate) / (matches + shrink_matches)``
+    so tiny-sample clubs are pulled toward 1.0 instead of running away.
+    With ``shrink_matches=0`` both scales average to exactly 1.0, otherwise
+    they average near 1.0. A higher defence strength means more goals
+    conceded.
     """
+    shrink_matches = float(shrink_matches)
+    if not np.isfinite(shrink_matches) or shrink_matches < 0:
+        raise ValueError(
+            f"shrink_matches must be non-negative, got {shrink_matches!r}."
+        )
     if features.empty:
         raise ValueError("Team feature table is empty.")
     strengths = _coerce_numeric(
@@ -201,14 +221,19 @@ def compute_team_strengths(features: pd.DataFrame) -> pd.DataFrame:
 
     scoring_rate = compute_league_baseline(strengths)
     concession_rate = _league_rate(strengths, "goals_against")
-    per_match_for = strengths["goals_for"] / strengths["matches_played"]
-    per_match_against = strengths["goals_against"] / strengths["matches_played"]
+    matches = strengths["matches_played"]
+    shrunk_for = (
+        strengths["goals_for"] + shrink_matches * scoring_rate
+    ) / (matches + shrink_matches)
+    shrunk_against = (
+        strengths["goals_against"] + shrink_matches * concession_rate
+    ) / (matches + shrink_matches)
 
     table = pd.DataFrame(
         {
             "club_id": strengths["club_id"].astype(int),
-            "attack_strength": per_match_for / scoring_rate,
-            "defense_strength": per_match_against / concession_rate,
+            "attack_strength": shrunk_for / scoring_rate,
+            "defense_strength": shrunk_against / concession_rate,
         }
     )
     value_columns = ["attack_strength", "defense_strength"]
@@ -397,10 +422,14 @@ def predict_match(
     max_goals: int = DEFAULT_MAX_GOALS,
     dixon_coles: bool = False,
     rho: float = DEFAULT_RHO,
+    neutral: bool = False,
 ) -> MatchPrediction:
-    """Estimate expected goals and 1X2 probabilities for a single fixture."""
+    """Estimate expected goals and 1X2 probabilities for a single fixture.
+
+    ``neutral=True`` switches the home advantage off (e.g. a final).
+    """
     baseline = compute_league_baseline(features)
-    advantage = compute_home_advantage(features)
+    advantage = 1.0 if neutral else compute_home_advantage(features)
     strengths = compute_team_strengths(features).set_index("club_id")
 
     home_id = _club_id(home_club_id, "home_club_id")
@@ -442,6 +471,125 @@ def predict_match(
     )
 
 
+def fit_dixon_coles_rho(
+    lambda_home: np.ndarray | list[float],
+    lambda_away: np.ndarray | list[float],
+    home_goals: np.ndarray | list[int],
+    away_goals: np.ndarray | list[int],
+    candidates: np.ndarray | list[float] | None = None,
+) -> float:
+    """Grid-search the Dixon-Coles rho on observed scorelines.
+
+    Maximises the standard (unnormalised) DC-corrected Poisson
+    log-likelihood of the given matches over ``candidates`` and returns the
+    rho with the highest likelihood.
+    """
+    lam_home = np.asarray(lambda_home, dtype=float)
+    lam_away = np.asarray(lambda_away, dtype=float)
+    goals_home = np.asarray(home_goals, dtype=float)
+    goals_away = np.asarray(away_goals, dtype=float)
+
+    arrays = {
+        "lambda_home": lam_home,
+        "lambda_away": lam_away,
+        "home_goals": goals_home,
+        "away_goals": goals_away,
+    }
+    for name, array in arrays.items():
+        if array.ndim != 1 or array.size == 0:
+            raise ValueError(f"{name} must be a non-empty 1-D array.")
+    if len({len(array) for array in arrays.values()}) != 1:
+        raise ValueError("All inputs must have the same length.")
+    if not np.isfinite(lam_home).all() or not np.isfinite(lam_away).all():
+        raise ValueError("Lambdas must be finite numbers.")
+    if (lam_home <= 0).any() or (lam_away <= 0).any():
+        raise ValueError("Lambdas must be greater than zero.")
+    for name, array in (("home_goals", goals_home), ("away_goals", goals_away)):
+        if (array < 0).any() or not np.equal(array, np.rint(array)).all():
+            raise ValueError(f"{name} must be non-negative integers.")
+
+    if candidates is None:
+        candidates = np.round(np.arange(-0.30, 0.1001, 0.01), 2)
+    candidates = np.asarray(candidates, dtype=float)
+    if candidates.ndim != 1 or candidates.size == 0:
+        raise ValueError("candidates must be a non-empty 1-D array.")
+
+    gh = goals_home.astype(int)
+    ga = goals_away.astype(int)
+    base = poisson.logpmf(gh, lam_home) + poisson.logpmf(ga, lam_away)
+
+    cell_00 = (gh == 0) & (ga == 0)
+    cell_01 = (gh == 0) & (ga == 1)
+    cell_10 = (gh == 1) & (ga == 0)
+    cell_11 = (gh == 1) & (ga == 1)
+
+    best_rho: float | None = None
+    best_ll = -np.inf
+    for candidate in candidates:
+        rho = float(candidate)
+        if not -1.0 < rho < 1.0:
+            raise ValueError(f"rho candidates must be between -1 and 1, got {rho:g}.")
+
+        tau = np.ones(len(gh), dtype=float)
+        tau[cell_00] = 1.0 - lam_home[cell_00] * lam_away[cell_00] * rho
+        tau[cell_01] = 1.0 + lam_home[cell_01] * rho
+        tau[cell_10] = 1.0 + lam_away[cell_10] * rho
+        tau[cell_11] = 1.0 - rho
+        if (tau <= 0).any():
+            continue  # this rho is invalid for these lambdas
+
+        log_likelihood = float(np.sum(base + np.log(tau)))
+        if log_likelihood > best_ll:
+            best_ll = log_likelihood
+            best_rho = rho
+
+    if best_rho is None:
+        raise ValueError("No valid rho candidate for these inputs.")
+    return best_rho
+
+
+def predict_match_poisson(
+    model: PoissonStrengthModel,
+    home_club_id: int,
+    away_club_id: int,
+    max_goals: int = DEFAULT_MAX_GOALS,
+    dixon_coles: bool = False,
+    rho: float = DEFAULT_RHO,
+    neutral: bool = False,
+) -> MatchPrediction:
+    """Expected goals and 1X2 probabilities from a fitted Poisson model.
+
+    ``neutral=True`` switches the home advantage off (e.g. a final).
+    ``league_baseline`` reports the model's neutral-venue intercept.
+    """
+    home_id = _club_id(home_club_id, "home_club_id")
+    away_id = _club_id(away_club_id, "away_club_id")
+    lambda_home, lambda_away = model.expected_goals(
+        home_id, away_id, neutral=neutral
+    )
+    matrix = scoreline_probability_matrix(
+        lambda_home,
+        lambda_away,
+        max_goals=max_goals,
+        dixon_coles=dixon_coles,
+        rho=rho,
+    )
+    outcomes = outcome_probabilities(matrix)
+
+    return MatchPrediction(
+        home_club_id=home_id,
+        away_club_id=away_id,
+        league_baseline=float(np.exp(model.intercept)),
+        home_advantage=1.0 if neutral else float(np.exp(model.home_effect)),
+        lambda_home=lambda_home,
+        lambda_away=lambda_away,
+        home=outcomes["home"],
+        draw=outcomes["draw"],
+        away=outcomes["away"],
+        scoreline_matrix=matrix,
+    )
+
+
 # Command line interface
 
 
@@ -453,15 +601,49 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     parser.add_argument(
+        "--model",
+        choices=["poisson", "ratio"],
+        default="poisson",
+        help=(
+            "Strength model: 'poisson' (opponent-adjusted, shrunk, "
+            "recency-weighted; default) or 'ratio' (feature-table rates)."
+        ),
+    )
+    parser.add_argument(
         "--features",
         default=str(DEFAULT_FEATURES_PATH),
-        help="Path to team_features.csv.",
+        help="Path to team_features.csv (ratio model only).",
+    )
+    parser.add_argument(
+        "--games",
+        default=str(DEFAULT_GAMES_PATH),
+        help="Path to games_cleaned.csv (poisson model only).",
     )
     parser.add_argument(
         "--home", type=int, required=True, help="Home club id."
     )
     parser.add_argument(
         "--away", type=int, required=True, help="Away club id."
+    )
+    parser.add_argument(
+        "--neutral",
+        action="store_true",
+        help="Play at a neutral venue (no home advantage).",
+    )
+    parser.add_argument(
+        "--ridge",
+        type=float,
+        default=DEFAULT_RIDGE,
+        help=f"Poisson shrinkage strength (default: {DEFAULT_RIDGE:g}).",
+    )
+    parser.add_argument(
+        "--half-life",
+        type=float,
+        default=DEFAULT_HALF_LIFE_DAYS,
+        help=(
+            "Recency half-life in days for the Poisson fit "
+            f"(default: {DEFAULT_HALF_LIFE_DAYS:g})."
+        ),
     )
     parser.add_argument(
         "--max-goals",
@@ -482,30 +664,59 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    features_path = Path(args.features)
-    if not features_path.exists():
-        raise FileNotFoundError(f"No team features file found at {features_path}.")
-    features = pd.read_csv(features_path)
-
-    prediction = predict_match(
-        features,
-        args.home,
-        args.away,
-        max_goals=args.max_goals,
-        dixon_coles=args.dixon_coles,
-        rho=args.rho,
-    )
+    if args.model == "poisson":
+        games_path = Path(args.games)
+        if not games_path.exists():
+            raise FileNotFoundError(f"No games file found at {games_path}.")
+        games = pd.read_csv(games_path)
+        model = fit_poisson_model(
+            games,
+            half_life_days=args.half_life,
+            ridge=args.ridge,
+        )
+        prediction = predict_match_poisson(
+            model,
+            args.home,
+            args.away,
+            max_goals=args.max_goals,
+            dixon_coles=args.dixon_coles,
+            rho=args.rho,
+            neutral=args.neutral,
+        )
+    else:
+        features_path = Path(args.features)
+        if not features_path.exists():
+            raise FileNotFoundError(
+                f"No team features file found at {features_path}."
+            )
+        features = pd.read_csv(features_path)
+        prediction = predict_match(
+            features,
+            args.home,
+            args.away,
+            max_goals=args.max_goals,
+            dixon_coles=args.dixon_coles,
+            rho=args.rho,
+            neutral=args.neutral,
+        )
 
     names: dict[int, str] = {}
-    if {"club_id", "name"}.issubset(features.columns):
-        names = {
-            int(club_id): str(name)
-            for club_id, name in zip(features["club_id"], features["name"])
-        }
+    if DEFAULT_FEATURES_PATH.exists():
+        name_table = pd.read_csv(DEFAULT_FEATURES_PATH)
+        if {"club_id", "name"}.issubset(name_table.columns):
+            names = {
+                int(club_id): str(name)
+                for club_id, name in zip(
+                    name_table["club_id"], name_table["name"]
+                )
+            }
     home_name = names.get(prediction["home_club_id"], "?")
     away_name = names.get(prediction["away_club_id"], "?")
 
+    print(f"Model: {args.model}")
     print(f"Fixture: {home_name} (home) vs {away_name} (away)")
+    if args.neutral:
+        print("Venue: neutral (no home advantage)")
     print(f"League baseline: {prediction['league_baseline']:.3f} goals/team/match")
     print(f"Home advantage factor: {prediction['home_advantage']:.3f}")
     print(
